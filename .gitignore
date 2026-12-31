@@ -1,0 +1,39 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Node.js
+node_modules/
+dist/
+npm-debug.log*
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Local datasets, ML models & databases
+*.csv
+*.tsv
+*.parquet
+*.pkl
+*.joblib
+*.h5
+*.onnx
+*.db
+*.sqlite
+*.sqlite3
+ml/artifacts/
+data/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

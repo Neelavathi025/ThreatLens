@@ -1,0 +1,5 @@
+{
+  "name": "ThreatLens",
+  "description": "Real-Time Phishing & Malicious URL Intelligence System.",
+  "requestFramePermissions": []
+}

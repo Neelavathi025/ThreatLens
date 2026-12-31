@@ -1,294 +1,94 @@
-# ThreatLens 🛡️
-> Phishing URL Detection with Cyber Threat Intelligence
+# ThreatLens
 
-## Overview
+**Real-Time Phishing & Malicious URL Intelligence System**
 
-ThreatLens is an end-to-end phishing URL detection system that combines machine learning, cyber threat intelligence, URL obfuscation checks, typosquatting analysis, and DNS/WHOIS enrichment. It includes a FastAPI backend for scanning URLs, a React dashboard for investigation and reporting, and a Chrome extension that automatically checks pages as you browse. The ML pipeline trains on phishing URL datasets such as ISCX URL 2016 or PhishTank-style malicious URL exports. The project is designed for local development, security demos, and rapid experimentation with phishing detection workflows.
-It detects URL is phished or not using the traning given by kaggle dataset operations
+ThreatLens is a cybersecurity threat intelligence platform for analyzing suspicious URLs using lexical feature extraction, obfuscation decoding, typosquatting and combo-squatting detection, DNS/WHOIS (RDAP) enrichment, and optional cyber threat intelligence (VirusTotal, URLHaus).
 
-```powershell
-git clone https://github.com/vsvsvsarma31/ThreatLens.git
-cd threatlens
-```
+---
 
-## Architecture Diagram
+## Architecture
 
-```text
-+-------------------+        +-------------------+        +----------------------+
-| Chrome Extension  | -----> | FastAPI Backend   | -----> | ML Detection Pipeline|
-| Auto page scanner |        | /analyze endpoint |        | preprocess + train   |
-+-------------------+        +---------+---------+        +----------+-----------+
-                                      |                             |
-                                      v                             v
-+-------------------+        +-------------------+        +----------------------+
-| React Dashboard   | <----- | Scan History API  |        | model.pkl + features |
-| Reports + charts  |        | stats + history   |        | generated locally    |
-+-------------------+        +---------+---------+        +----------------------+
-                                      |
-                                      v
-                           +----------------------+
-                           | Threat Intelligence  |
-                           | VT + DNS + WHOIS     |
-                           +----------------------+
-```
+- **Frontend (`src/`)**: React 18 (**JavaScript/JSX only**), Vite 5, Tailwind CSS 3, TanStack Query, Axios, Recharts, `jspdf`.
+  - `src/pages/`: `ScannerPage.jsx`, `HistoryPage.jsx`, `AnalyticsPage.jsx`, `ReportsPage.jsx`
+  - `src/components/`: `URLScanner.jsx`, `StatsBar.jsx`
+  - `src/services/api.js`: unified Axios client using `VITE_API_BASE_URL` (default `/api`)
+  - `src/hooks/useThreatLens.js`: TanStack Query hooks
+  - `src/utils/format.js`: label metadata, risk bucket colors, formatting, CSV escaping
+  - `src/styles/index.css`: Tailwind base reset & theme styling
+- **Live Node.js Server (`server.js`)**: Express 4 server on port `3000` serving `/api/*` and the React app (used in single-process Node.js environments such as AI Studio preview).
+  - Includes rate limiting, security headers, malformed-JSON handling, DNS/RDAP TTL caching, UUID scan IDs, obfuscation decoding, combo-squat/homoglyph typosquatting, 29 lexical features, and a clearly labeled **heuristic fallback** when no trained ML model is present.
+- **Python Backend (`backend/`) & ML Pipeline (`ml/`)**: Standardised FastAPI + Pydantic v2 + Scikit-learn/Pandas/NumPy/Matplotlib project structure for local and Docker execution.
+  - `backend/routes/`: `health.py`, `analyze.py`, `history.py`
+  - `backend/services/`: `obfuscation.py`, `typosquat.py`, `whois_dns.py`, `cti.py`, `risk.py`, `store.py`
+  - `backend/utils/url_utils.py`, `backend/schemas.py`, `backend/config.py`, `backend/main.py`
+  - `ml/features.py` (29 lexical URL features), `ml/predict.py` (real artifact loader + safelist override)
 
-## Features
+---
 
-- ML-based URL classification for phishing, malware, defacement, benign, and suspicious URLs.
-- FastAPI backend with health checks, URL analysis, scan history, and statistics endpoints.
-- React dashboard with scanner UI, risk visualizations, history, reports, and PDF export.
-- Chrome extension that auto-scans visited pages and provides browser-level warnings.
-- Cyber threat intelligence enrichment with VirusTotal-ready configuration.
-- URL obfuscation, typosquatting, DNS, and WHOIS analysis helpers.
-- Reproducible local training workflow using ignored dataset and model artifacts.
+## Setup Instructions
 
-```powershell
-git status
-```
-
-## Tech Stack
-
-| Component | Technology |
-| --- | --- |
-| Backend API | Python 3.11+, FastAPI, Uvicorn |
-| ML Pipeline | scikit-learn, NumPy, pandas, joblib |
-| Threat Intelligence | VirusTotal API, DNS, WHOIS helpers |
-| Dashboard | React, Vite, JavaScript, CSS |
-| Extension | Chrome Extension Manifest V3, JavaScript |
-| Testing | pytest, JavaScript extension tests |
-| Version Control | Git, GitHub |
-
-```powershell
-python --version
-node --version
-git --version
-```
-
-## Prerequisites
-
-- Python 3.11+: download from https://www.python.org/downloads/
-- Node.js 18+: download from https://nodejs.org/en/download
-- Chrome browser: download from https://www.google.com/chrome/
-- Git: download from https://git-scm.com/downloads
-
-```powershell
-python --version
-node --version
-npm --version
-git --version
-```
-
-## Quick Start
-
-### 1. Clone the repo
-
-```powershell
-git clone https://github.com/vsvsvsarma31/ThreatLens.git
-cd threatlens
-```
-
-Expected output: Git downloads the repository and creates a local `threatlens` folder.
-
-### 2. Train the ML Model
-
-Download `malicious_phish.csv` from Kaggle, using an ISCX URL 2016 dataset export or a PhishTank-style malicious URL dataset. Place `malicious_phish.csv` in the project root beside `README.md`.
-
-```powershell
-cd threatlens
-python -m pip install -r backend/requirements.txt
-python -m ml.preprocess
-python -m ml.train
-```
-
-Expected output: preprocessing creates local training arrays, and training creates model artifacts such as `model.pkl`. The full preprocessing and training flow can take about 15 minutes depending on your CPU and dataset size.
-
-### 3. Configure Environment
-
-```powershell
+### 1. Environment Configuration
+```bash
 cp .env.example .env
-notepad .env
 ```
 
-Environment variables:
+Environment variables (all optional for basic scanning):
 
 | Variable | Description |
 | --- | --- |
-| `VIRUSTOTAL_API_KEY` | Optional VirusTotal API key for threat intelligence enrichment. Get a free key at https://www.virustotal.com/. |
+| `VIRUSTOTAL_API_KEY` | Optional free VirusTotal v3 API key for CTI enrichment |
+| `URLHAUS_AUTH_KEY` | Optional abuse.ch URLHaus `Auth-Key` for URL reputation lookup |
+| `PORT` | Server port (default `3000` for Node.js server) |
+| `CORS_ORIGINS` | Comma-separated allowed origins for FastAPI backend |
+| `VITE_API_BASE_URL` | Frontend API base URL (default `/api`) |
+| `MODEL_PATH` | Path to trained ML model artifact (default `ml/artifacts/model.pkl`) |
+| `LABEL_ENCODER_PATH` | Path to fitted label encoder (default `ml/artifacts/label_encoder.pkl`) |
 
-```powershell
-Get-Content .env
-```
+Never commit `.env`, datasets (`*.csv`), or trained model artifacts (`*.pkl`, `*.joblib`).
 
-### 4. Start Backend
-
-```powershell
-cd threatlens
-python -m pip install -r backend/requirements.txt
-python -m uvicorn backend.main:app --reload --port 8000
-```
-
-Verify the backend in a second PowerShell window:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-```
-
-Expected response:
-
-```json
-{"status":"ok"}
-```
-
-You can also open http://127.0.0.1:8000/health in your browser and confirm it returns `{"status":"ok"}`.
-
-### 5. Start Dashboard
-
-```powershell
-cd threatlens\dashboard
+### 2. Run Frontend + Live Node.js Server
+```bash
 npm install
 npm run dev
 ```
+Open `http://localhost:3000`.
 
-Open the dashboard:
-
-```powershell
-Start-Process http://localhost:5173
+Production build:
+```bash
+npm run build
+npm start
 ```
 
-Expected output: Vite starts a local development server and prints a `Local:` URL for the React dashboard.
-
-### 6. Load Chrome Extension
-
-```powershell
-Start-Process chrome://extensions
+### 3. Run Python FastAPI Backend (Local / Docker)
+```bash
+python -m pip install -r backend/requirements.txt
+uvicorn backend.main:app --reload --port 8000
+```
+Verify:
+```bash
+curl http://127.0.0.1:8000/health
 ```
 
-1. Enable Developer Mode.
-2. Click Load Unpacked.
-3. Select `threatlens\extension\`.
-4. Pin ThreatLens to the toolbar.
+> **Note:** Until a real dataset is supplied and `ml/artifacts/model.pkl` + `ml/artifacts/label_encoder.pkl` are generated locally, the Python FastAPI backend truthfully reports `ml_ready: false` and `label: "unknown"` rather than fabricating predictions. The Node.js preview server reports `mode: "heuristic"`.
 
-Expected result: the ThreatLens extension appears in Chrome and can scan the current tab.
-
-## Usage
-
-- Paste any URL in the dashboard and click Analyze.
-- Let the extension auto-scan every page you visit.
-- Go to the Reports tab, select scans, and export a PDF report.
-
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/analyze -ContentType "application/json" -Body '{"url":"https://example.com"}'
-Invoke-RestMethod http://127.0.0.1:8000/history
-Invoke-RestMethod http://127.0.0.1:8000/stats
+### 4. Docker Compose (Local Full Stack)
+```bash
+docker compose up --build
 ```
+
+---
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| POST | `/analyze` | Analyze a URL |
-| GET | `/history` | Get scan history |
-| GET | `/stats` | Get statistics |
-| GET | `/health` | Health check |
+| Method | Node Path | FastAPI Path | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | `/health` | Service status, ML readiness, CTI key status |
+| `POST` | `/api/analyze` | `/analyze` | Full URL analysis (obfuscation, typosquat, DNS/WHOIS, CTI, risk score) |
+| `GET` | `/api/history` | `/history` | Last 500 scan records |
+| `GET` | `/api/stats` | `/stats` | Aggregate counts and risk bucket distribution |
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-```
-
-## Model Performance
-
-| Metric | Score |
-| --- | --- |
-| Overall Accuracy | 92.2% |
-| Defacement F1 | 98.3% |
-| Malware F1 | 93.9% |
-| Inference Time | ~2ms |
-
-```powershell
-python -m pytest tests/test_model.py
-```
-
-## Common Issues
-
-| Error | Fix |
-| --- | --- |
-| `ModuleNotFoundError` | Install backend dependencies with `python -m pip install -r backend/requirements.txt` from the project root. |
-| CORS error in dashboard | Confirm the backend is running on `http://127.0.0.1:8000` and restart `npm run dev` in `dashboard`. |
-| `uvicorn` not found | Use `python -m uvicorn backend.main:app --reload --port 8000` after installing requirements. |
-| `model.pkl` missing | Download `malicious_phish.csv`, place it in the project root, then run `python -m ml.preprocess` and `python -m ml.train`. |
-
-```powershell
-python -m pip install -r backend/requirements.txt
-python -m ml.preprocess
-python -m ml.train
-python -m uvicorn backend.main:app --reload --port 8000
-```
-
-## Project Structure
-
-```text
-threatlens/
-|-- backend/
-|   |-- main.py
-|   |-- models.py
-|   |-- cti.py
-|   |-- obfuscation.py
-|   |-- typosquat.py
-|   |-- whois_dns.py
-|   `-- requirements.txt
-|-- dashboard/
-|   |-- package.json
-|   |-- vite.config.js
-|   `-- src/
-|       |-- App.jsx
-|       |-- api/
-|       |   `-- client.js
-|       `-- components/
-|           |-- RiskChart.jsx
-|           |-- ScanHistory.jsx
-|           |-- StatsBar.jsx
-|           |-- ThreatReport.jsx
-|           `-- URLScanner.jsx
-|-- extension/
-|   |-- manifest.json
-|   |-- background.js
-|   |-- content.js
-|   |-- icons/
-|   `-- popup/
-|       |-- popup.html
-|       |-- popup.css
-|       `-- popup.js
-|-- ml/
-|   |-- features.py
-|   |-- preprocess.py
-|   |-- train.py
-|   |-- predict.py
-|   `-- tune.py
-|-- tests/
-|   |-- test_api.py
-|   |-- test_cti.py
-|   |-- test_extension.js
-|   |-- test_features.py
-|   |-- test_model.py
-|   `-- test_whois.py
-|-- .env.example
-|-- .gitignore
-|-- docker-compose.yml
-|-- BEGINNER_GUIDE.md
-|-- README.md
-`-- LICENSE
-```
-
-```powershell
-Get-ChildItem -Recurse -File | Where-Object { $_.FullName -notmatch "node_modules|__pycache__|\.git" }
-```
+---
 
 ## License
 
 MIT
-
-```powershell
-Get-Content LICENSE
-```
-
-
