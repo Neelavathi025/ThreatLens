@@ -95,3 +95,34 @@ export const getDomainSummary = async (domain) => {
   const response = await apiClient.get('/domain/summary', { params: { domain } });
   return response.data;
 };
+
+export const getAnalyticsOverview = async () => {
+  const response = await apiClient.get('/analytics/overview');
+  return response.data;
+};
+
+export const getAnalyticsProfile = async (datasetId = null) => {
+  const response = await apiClient.get('/analytics/profile', {
+    params: datasetId ? { dataset_id: datasetId } : undefined,
+    timeout: 60000,
+  });
+  return response.data;
+};
+
+export const getAnalyticsEvaluation = async () => {
+  const response = await apiClient.get('/analytics/evaluation');
+  return response.data;
+};
+
+export const getAnalyticsCharts = async () => {
+  const response = await apiClient.get('/analytics/charts');
+  return response.data;
+};
+
+export const getChartUrl = (chartType, datasetId = null, feature = 'url_length') => {
+  const params = new URLSearchParams();
+  if (datasetId) params.set('dataset_id', datasetId);
+  if (feature) params.set('feature', feature);
+  return `${baseURL}/analytics/charts/${encodeURIComponent(chartType)}?${params.toString()}`;
+};
+

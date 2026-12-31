@@ -3,6 +3,10 @@ import {
   analyzeURL,
   deleteDataset,
   enrichDomain,
+  getAnalyticsCharts,
+  getAnalyticsEvaluation,
+  getAnalyticsOverview,
+  getAnalyticsProfile,
   getDatasets,
   getHealth,
   getHistory,
@@ -16,6 +20,10 @@ export const QUERY_KEYS = {
   history: ['history'],
   stats: ['stats'],
   datasets: ['datasets'],
+  analyticsOverview: ['analytics', 'overview'],
+  analyticsProfile: (datasetId) => ['analytics', 'profile', datasetId || 'history'],
+  analyticsEvaluation: ['analytics', 'evaluation'],
+  analyticsCharts: ['analytics', 'charts'],
 };
 
 export function useHealth() {
@@ -49,6 +57,7 @@ export function useAnalyzeUrl() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEYS.history });
       queryClient.invalidateQueries({ queryKey: QUERY_KEYS.stats });
+      queryClient.invalidateQueries({ queryKey: ['analytics'] });
     },
   });
 }
@@ -67,6 +76,7 @@ export function useUploadDataset() {
     mutationFn: ({ file, onUploadProgress }) => uploadDataset(file, onUploadProgress),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEYS.datasets });
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.analyticsOverview });
     },
   });
 }
@@ -77,6 +87,7 @@ export function useProcessDataset() {
     mutationFn: ({ datasetId, options }) => processDataset(datasetId, options),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEYS.datasets });
+      queryClient.invalidateQueries({ queryKey: ['analytics'] });
     },
   });
 }
@@ -87,6 +98,7 @@ export function useDeleteDataset() {
     mutationFn: deleteDataset,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEYS.datasets });
+      queryClient.invalidateQueries({ queryKey: ['analytics'] });
     },
   });
 }
@@ -96,3 +108,36 @@ export function useEnrichDomain() {
     mutationFn: enrichDomain,
   });
 }
+
+export function useAnalyticsOverview(refetchInterval = 15000) {
+  return useQuery({
+    queryKey: QUERY_KEYS.analyticsOverview,
+    queryFn: getAnalyticsOverview,
+    refetchInterval: refetchInterval > 0 ? refetchInterval : false,
+  });
+}
+
+export function useAnalyticsProfile(datasetId = null, refetchInterval = 15000) {
+  return useQuery({
+    queryKey: QUERY_KEYS.analyticsProfile(datasetId),
+    queryFn: () => getAnalyticsProfile(datasetId),
+    refetchInterval: !datasetId && refetchInterval > 0 ? refetchInterval : false,
+  });
+}
+
+export function useAnalyticsEvaluation() {
+  return useQuery({
+    queryKey: QUERY_KEYS.analyticsEvaluation,
+    queryFn: getAnalyticsEvaluation,
+    staleTime: 30000,
+  });
+}
+
+export function useAnalyticsCharts() {
+  return useQuery({
+    queryKey: QUERY_KEYS.analyticsCharts,
+    queryFn: getAnalyticsCharts,
+    staleTime: 30000,
+  });
+}
+

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import CORS_ORIGINS, LABEL_ENCODER_PATH, MODEL_PATH
-from backend.routes import analyze, datasets, domain, health, history
+from backend.routes import analyze, analytics, datasets, domain, health, history
 
 try:
     import joblib  # type: ignore[import-not-found]
@@ -22,6 +22,7 @@ async def lifespan(app: FastAPI):
     app.state.model = None
     app.state.label_encoder = None
     app.state.ml_ready = False
+    app.state.last_evaluation = None
 
     if joblib and os.path.exists(MODEL_PATH) and os.path.exists(LABEL_ENCODER_PATH):
         try:
@@ -63,3 +64,4 @@ app.include_router(analyze.router)
 app.include_router(history.router)
 app.include_router(datasets.router)
 app.include_router(domain.router)
+app.include_router(analytics.router)

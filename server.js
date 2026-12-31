@@ -2648,6 +2648,772 @@ api.delete('/datasets/:datasetId', (req, res) => {
   return res.json({ deleted: true, dataset_id: rec.dataset_id });
 });
 
+// ── Stage 8: Statistical Feature Profiling & Visual Analytics ─────────────────
+
+const ANALYTICS_SAMPLE_LIMIT = Math.max(100, Number(process.env.ANALYTICS_SAMPLE_LIMIT) || 10000);
+const ANALYTICS_NUMERIC_FEATURES = [
+  { key: 'url_length', label: 'URL length (chars)' },
+  { key: 'domain_length', label: 'Domain length (chars)' },
+  { key: 'subdomain_count', label: 'Subdomain count' },
+  { key: 'num_special', label: 'Special characters' },
+  { key: 'num_digits', label: 'Digits count' },
+  { key: 'query_param_count', label: 'Query parameters' },
+  { key: 'suspicious_keyword_count', label: 'Suspicious keywords' },
+  { key: 'entropy', label: 'Shannon entropy (bits)' },
+];
+const ANALYTICS_CORR_FEATURES = [
+  ...ANALYTICS_NUMERIC_FEATURES,
+  { key: 'has_https', label: 'HTTPS flag (0/1)' },
+];
+const ANALYTICS_SAFE_LABELS = new Set(['safe', 'benign', 'legitimate', 'clean', 'good', 'normal', '0', 'false']);
+const ANALYTICS_SUSPICIOUS_LABELS = new Set(['suspicious', 'warning', 'uncertain', 'gray', 'grey', 'review']);
+const ANALYTICS_MALICIOUS_LABELS = new Set([
+  'malicious', 'phishing', 'malware', 'defacement', 'bad', 'spam', 'evil', 'scam', '1', 'true',
+]);
+const ANALYTICS_CHART_CATALOG = [
+  { type: 'feature_histogram', title: 'Feature Distribution Histogram', category: 'distribution' },
+  { type: 'feature_boxplot', title: 'Feature Distribution Box Plot', category: 'distribution' },
+  { type: 'feature_comparison', title: 'Class Feature Comparison', category: 'distribution' },
+  { type: 'correlation_heatmap', title: 'Pearson Correlation Heatmap', category: 'correlation' },
+  { type: 'protocol_distribution', title: 'HTTPS vs HTTP Distribution', category: 'distribution' },
+  { type: 'keyword_frequency', title: 'Suspicious Keyword Frequency', category: 'distribution' },
+  { type: 'threat_distribution', title: 'Threat Class Distribution', category: 'threat' },
+  { type: 'roc_curve', title: 'ROC Curve', category: 'evaluation' },
+  { type: 'confusion_matrix', title: 'Confusion Matrix', category: 'evaluation' },
+  { type: 'pr_curve', title: 'Precision-Recall Curve', category: 'evaluation' },
+  { type: 'feature_importance', title: 'Feature Importance', category: 'evaluation' },
+];
+const ALLOWED_CHART_TYPES = new Set(ANALYTICS_CHART_CATALOG.map((c) => c.type));
+
+function normalizeThreatClass(rawLabel) {
+  if (rawLabel === null || rawLabel === undefined) return 'unclassified';
+  const clean = String(rawLabel).trim().toLowerCase();
+  if (!clean || ['unknown', 'none', 'null', 'nan', 'n/a'].includes(clean)) return 'unclassified';
+  if (ANALYTICS_SAFE_LABELS.has(clean)) return 'safe';
+  if (ANALYTICS_SUSPICIOUS_LABELS.has(clean)) return 'suspicious';
+  if (ANALYTICS_MALICIOUS_LABELS.has(clean)) return 'malicious';
+  return 'unclassified';
+}
+
+function cleanNumericValues(values) {
+  const clean = [];
+  let missing = 0;
+  for (const val of values) {
+    if (val === null || val === undefined || val === '') {
+      missing += 1;
+      continue;
+    }
+    const num = typeof val === 'boolean' ? (val ? 1 : 0) : Number(val);
+    if (!Number.isFinite(num)) {
+      missing += 1;
+      continue;
+    }
+    clean.push(num);
+  }
+  return { clean, missing };
+}
+
+function percentileLinear(sortedVals, pct) {
+  const n = sortedVals.length;
+  if (n === 0) return null;
+  if (n === 1) return sortedVals[0];
+  const rank = (pct / 100) * (n - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  if (lo === hi) return sortedVals[lo];
+  const w = rank - lo;
+  return sortedVals[lo] * (1 - w) + sortedVals[hi] * w;
+}
+
+function roundStat(val) {
+  return val === null || val === undefined || !Number.isFinite(val) ? null : Number(val.toFixed(4));
+}
+
+function computeSummaryStats(values, missingExtra = 0) {
+  const { clean, missing } = cleanNumericValues(values);
+  const totalMissing = missing + Math.max(0, Number(missingExtra) || 0);
+  const count = clean.length;
+  if (count === 0) {
+    return {
+      count: 0,
+      missing_count: totalMissing,
+      min: null,
+      q1: null,
+      median: null,
+      q3: null,
+      p95: null,
+      max: null,
+      iqr: null,
+      mean: null,
+      std: null,
+      sample_std: null,
+      outlier_count: 0,
+      outlier_lower_bound: null,
+      outlier_upper_bound: null,
+    };
+  }
+  const sorted = [...clean].sort((a, b) => a - b);
+  const minVal = sorted[0];
+  const maxVal = sorted[sorted.length - 1];
+  const meanVal = sorted.reduce((acc, v) => acc + v, 0) / count;
+  const varPop = sorted.reduce((acc, v) => acc + (v - meanVal) ** 2, 0) / count;
+  const stdVal = Math.sqrt(Math.max(0, varPop));
+  const sampleStd = count > 1 ? Math.sqrt(Math.max(0, (varPop * count) / (count - 1))) : 0;
+  const q1 = percentileLinear(sorted, 25);
+  const med = percentileLinear(sorted, 50);
+  const q3 = percentileLinear(sorted, 75);
+  const p95 = percentileLinear(sorted, 95);
+  const iqr = q3 - q1;
+  const lower = q1 - 1.5 * iqr;
+  const upper = q3 + 1.5 * iqr;
+  const outlierCount = sorted.reduce((acc, v) => acc + (v < lower || v > upper ? 1 : 0), 0);
+
+  return {
+    count,
+    missing_count: totalMissing,
+    min: roundStat(minVal),
+    q1: roundStat(q1),
+    median: roundStat(med),
+    q3: roundStat(q3),
+    p95: roundStat(p95),
+    max: roundStat(maxVal),
+    iqr: roundStat(iqr),
+    mean: roundStat(meanVal),
+    std: roundStat(stdVal),
+    sample_std: roundStat(sampleStd),
+    outlier_count: outlierCount,
+    outlier_lower_bound: roundStat(lower),
+    outlier_upper_bound: roundStat(upper),
+  };
+}
+
+function fmtEdge(val) {
+  return Math.abs(val - Math.round(val)) < 1e-6 ? String(Math.round(val)) : val.toFixed(2);
+}
+
+function computeHistogram(values, targetBins = 12) {
+  const { clean } = cleanNumericValues(values);
+  if (clean.length === 0) return [];
+  const minVal = Math.min(...clean);
+  const maxVal = Math.max(...clean);
+  if (Math.abs(maxVal - minVal) < 1e-12) {
+    return [{ label: fmtEdge(minVal), start: roundStat(minVal), end: roundStat(maxVal), count: clean.length }];
+  }
+  const bins = Math.max(4, Math.min(targetBins, 20));
+  const unique = Array.from(new Set(clean)).sort((a, b) => a - b);
+  const allInt = unique.every((v) => Math.abs(v - Math.round(v)) < 1e-9);
+  if (allInt && unique.length <= bins) {
+    return unique.map((u) => ({
+      label: fmtEdge(u),
+      start: u,
+      end: u,
+      count: clean.reduce((acc, v) => acc + (Math.abs(v - u) < 1e-9 ? 1 : 0), 0),
+    }));
+  }
+  const step = (maxVal - minVal) / bins;
+  const counts = Array(bins).fill(0);
+  for (const x of clean) {
+    let idx = Math.floor((x - minVal) / step);
+    if (idx >= bins) idx = bins - 1;
+    counts[idx] += 1;
+  }
+  return counts.map((count, idx) => {
+    const start = minVal + idx * step;
+    const end = idx < bins - 1 ? minVal + (idx + 1) * step : maxVal;
+    return { label: `${fmtEdge(start)}–${fmtEdge(end)}`, start: roundStat(start), end: roundStat(end), count };
+  });
+}
+
+function computeBoxplot(values, missingExtra = 0) {
+  const stats = computeSummaryStats(values, missingExtra);
+  if (stats.count === 0) {
+    return { ...stats, whisker_low: null, whisker_high: null, outlier_values: [] };
+  }
+  const { clean } = cleanNumericValues(values);
+  const inliers = clean.filter((x) => x >= stats.outlier_lower_bound && x <= stats.outlier_upper_bound);
+  const outliers = clean
+    .filter((x) => x < stats.outlier_lower_bound || x > stats.outlier_upper_bound)
+    .slice(0, 50)
+    .map(roundStat);
+  return {
+    ...stats,
+    whisker_low: inliers.length > 0 ? roundStat(Math.min(...inliers)) : stats.min,
+    whisker_high: inliers.length > 0 ? roundStat(Math.max(...inliers)) : stats.max,
+    outlier_values: outliers,
+  };
+}
+
+function computePearson(xs, ys) {
+  const n = Math.min(xs.length, ys.length);
+  if (n < 2) return null;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sx += xs[i];
+    sy += ys[i];
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  let num = 0;
+  let dx2 = 0;
+  let dy2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dx = xs[i] - mx;
+    const dy = ys[i] - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  if (dx2 <= 1e-12 || dy2 <= 1e-12) return null;
+  const r = num / Math.sqrt(dx2 * dy2);
+  if (!Number.isFinite(r)) return null;
+  return roundStat(Math.max(-1, Math.min(1, r)));
+}
+
+function computeCorrelationMatrix(columns, featureMeta = ANALYTICS_CORR_FEATURES) {
+  const features = featureMeta.filter((m) => Array.isArray(columns[m.key]));
+  const sampleSize = features.length > 0 ? columns[features[0].key].length : 0;
+  if (features.length === 0 || sampleSize < 2) {
+    return { features, matrix: [], strongest_pairs: [], sample_size: sampleSize, method: 'pearson' };
+  }
+  const matrix = features.map((f1) =>
+    features.map((f2) => {
+      if (f1.key === f2.key) {
+        const s = computeSummaryStats(columns[f1.key]);
+        return s.std !== null && s.std > 1e-12 ? 1.0 : null;
+      }
+      return computePearson(columns[f1.key], columns[f2.key]);
+    }),
+  );
+  const pairs = [];
+  for (let i = 0; i < features.length; i += 1) {
+    for (let j = i + 1; j < features.length; j += 1) {
+      const r = matrix[i][j];
+      if (r !== null) {
+        pairs.push({
+          feature_a: features[i].key,
+          label_a: features[i].label,
+          feature_b: features[j].key,
+          label_b: features[j].label,
+          correlation: r,
+          abs_correlation: roundStat(Math.abs(r)),
+          direction: r >= 0 ? 'positive' : 'negative',
+        });
+      }
+    }
+  }
+  pairs.sort((a, b) => b.abs_correlation - a.abs_correlation);
+  return { features, matrix, strongest_pairs: pairs.slice(0, 12), sample_size: sampleSize, method: 'pearson' };
+}
+
+function buildAnalyticsCapabilities() {
+  return {
+    pandas_available: false,
+    numpy_available: false,
+    matplotlib_available: false,
+    sklearn_available: false,
+  };
+}
+
+function buildChartCatalog() {
+  return {
+    matplotlib_available: false,
+    charts: ANALYTICS_CHART_CATALOG.map((meta) => ({
+      ...meta,
+      available: false,
+      reason:
+        meta.category === 'evaluation'
+          ? 'Requires Python backend with trained ML model (model.pkl), labeled evaluation run, and Matplotlib.'
+          : 'Matplotlib PNG rendering runs in the Python backend; interactive Recharts views below use real backend statistics.',
+      endpoint: `/api/analytics/charts/${meta.type}`,
+    })),
+  };
+}
+
+function buildUnavailableEvaluation() {
+  return {
+    available: false,
+    status: 'model_unavailable',
+    reason:
+      'No trained ML model artifact (ml/artifacts/model.pkl) is loaded in this Node.js runtime. Train and evaluate a Scikit-learn model via the Python backend to produce real ROC, confusion matrix, PR curve, and feature importance artifacts.',
+    metrics: null,
+    confusion_matrix: null,
+    roc_curve: null,
+    pr_curve: null,
+    feature_importance: null,
+    engine: buildAnalyticsCapabilities(),
+  };
+}
+
+function rowFromLexical(lex, rawLabel) {
+  return {
+    url_length: Number(lex.url_length || 0),
+    domain_length: Number(lex.domain_length || 0),
+    subdomain_count: Number(lex.subdomain_count || 0),
+    num_special: Number(lex.num_special || 0),
+    num_digits: Number(lex.num_digits || 0),
+    query_param_count: Number(lex.query_param_count || 0),
+    suspicious_keyword_count: Number(lex.suspicious_keyword_count || 0),
+    entropy: Number(lex.entropy || 0),
+    has_https: lex.has_https ? 1 : 0,
+    threat_class: normalizeThreatClass(rawLabel),
+  };
+}
+
+function createDeterministicRng(seed = 42) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function buildProfilePayload(sampledRows, meta) {
+  const featureVectors = {};
+  for (const m of ANALYTICS_CORR_FEATURES) featureVectors[m.key] = [];
+  const perClassVectors = {};
+
+  for (const row of sampledRows) {
+    for (const m of ANALYTICS_CORR_FEATURES) featureVectors[m.key].push(row[m.key]);
+    if (row.threat_class !== 'unclassified') {
+      if (!perClassVectors[row.threat_class]) {
+        perClassVectors[row.threat_class] = {};
+        for (const m of ANALYTICS_NUMERIC_FEATURES) perClassVectors[row.threat_class][m.key] = [];
+      }
+      for (const m of ANALYTICS_NUMERIC_FEATURES) {
+        perClassVectors[row.threat_class][m.key].push(row[m.key]);
+      }
+    }
+  }
+
+  const activeClasses = ['safe', 'suspicious', 'malicious'].filter((c) => (meta.threatCounts[c] || 0) > 0);
+  const hasLabels = activeClasses.length > 0;
+  const missingExtra = meta.missingUrlRecords + meta.invalidRecords;
+
+  const featureStats = [];
+  const distributions = {};
+  const classComparisons = {};
+
+  for (const m of ANALYTICS_NUMERIC_FEATURES) {
+    const vals = featureVectors[m.key];
+    const stats = computeSummaryStats(vals, missingExtra);
+    const histogram = computeHistogram(vals);
+    const boxplot = computeBoxplot(vals, missingExtra);
+    featureStats.push({ key: m.key, label: m.label, ...stats });
+
+    const byClass = {};
+    const comp = {};
+    for (const cls of activeClasses) {
+      const clsVals = perClassVectors[cls]?.[m.key] || [];
+      if (clsVals.length > 0) {
+        const clsBox = computeBoxplot(clsVals);
+        byClass[cls] = clsBox;
+        comp[cls] = {
+          count: clsBox.count,
+          mean: clsBox.mean,
+          median: clsBox.median,
+          std: clsBox.std,
+          q1: clsBox.q1,
+          q3: clsBox.q3,
+        };
+      }
+    }
+    distributions[m.key] = { key: m.key, label: m.label, histogram, boxplot, by_class: byClass };
+    if (Object.keys(comp).length > 0) classComparisons[m.key] = comp;
+  }
+
+  const totalProto = (meta.protocolCounts.https || 0) + (meta.protocolCounts.http || 0);
+  const protocolDistribution = [
+    {
+      protocol: 'HTTPS',
+      count: meta.protocolCounts.https || 0,
+      pct: totalProto > 0 ? Number((((meta.protocolCounts.https || 0) / totalProto) * 100).toFixed(2)) : 0,
+    },
+    {
+      protocol: 'HTTP',
+      count: meta.protocolCounts.http || 0,
+      pct: totalProto > 0 ? Number((((meta.protocolCounts.http || 0) / totalProto) * 100).toFixed(2)) : 0,
+    },
+  ];
+
+  const totalThreat = Object.values(meta.threatCounts).reduce((a, b) => a + b, 0);
+  const threatDistribution = ['safe', 'suspicious', 'malicious', 'unclassified'].map((category) => ({
+    category,
+    count: meta.threatCounts[category] || 0,
+    pct: totalThreat > 0 ? Number((((meta.threatCounts[category] || 0) / totalThreat) * 100).toFixed(2)) : 0,
+  }));
+
+  const keywordFrequency = Array.from(meta.keywordCounts.entries())
+    .filter(([, count]) => count > 0)
+    .map(([keyword, count]) => ({ keyword, count }))
+    .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword));
+
+  const rawClassCounts = Array.from(meta.rawClassCounts.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  return {
+    source: meta.source,
+    source_name: meta.sourceName,
+    dataset_id: meta.datasetId,
+    total_records: meta.totalRecords,
+    valid_records: meta.validRecords,
+    invalid_records: meta.invalidRecords,
+    missing_url_records: meta.missingUrlRecords,
+    sample_size: sampledRows.length,
+    sample_limit: ANALYTICS_SAMPLE_LIMIT,
+    is_sampled: meta.validRecords > ANALYTICS_SAMPLE_LIMIT,
+    has_labels: hasLabels,
+    label_column: meta.labelColumn,
+    label_basis:
+      meta.source === 'dataset' && hasLabels
+        ? 'actual_dataset_labels'
+        : meta.source === 'history' && hasLabels
+          ? 'verified_model_predictions'
+          : 'none',
+    raw_class_counts: rawClassCounts,
+    threat_distribution: threatDistribution,
+    protocol_distribution: protocolDistribution,
+    suspicious_keyword_frequency: keywordFrequency,
+    feature_stats: featureStats,
+    distributions,
+    class_comparisons: classComparisons,
+    active_classes: activeClasses,
+    correlations: computeCorrelationMatrix(featureVectors, ANALYTICS_CORR_FEATURES),
+    engine: {
+      stats_backend: 'node_exact_streaming',
+      ...buildAnalyticsCapabilities(),
+    },
+  };
+}
+
+function profileScanHistoryNode() {
+  const rng = createDeterministicRng(42);
+  const sampled = [];
+  const protocolCounts = { https: 0, http: 0 };
+  const keywordCounts = new Map();
+  const rawClassCounts = new Map();
+  const threatCounts = { safe: 0, suspicious: 0, malicious: 0, unclassified: 0 };
+  let valid = 0;
+  let invalid = 0;
+  let missing = 0;
+
+  for (const item of historyStore) {
+    if (!item || typeof item !== 'object') {
+      invalid += 1;
+      continue;
+    }
+    let lex = item.lexical_features;
+    if (!lex || typeof lex !== 'object') {
+      const rawUrl = item.normalized_url || item.url;
+      if (!rawUrl) {
+        missing += 1;
+        continue;
+      }
+      try {
+        lex = extractLexicalAnalysis(validateAndNormalizeUrl(String(rawUrl)).normalized_url);
+      } catch {
+        invalid += 1;
+        continue;
+      }
+    }
+    valid += 1;
+    if (lex.has_https) protocolCounts.https += 1;
+    else protocolCounts.http += 1;
+    for (const kw of lex.suspicious_keywords || []) {
+      keywordCounts.set(kw, (keywordCounts.get(kw) || 0) + 1);
+    }
+
+    const predLabel = item.prediction_available ? item.label : null;
+    const tcls = normalizeThreatClass(predLabel);
+    threatCounts[tcls] += 1;
+    if (predLabel) {
+      const lk = String(predLabel).trim().toLowerCase();
+      rawClassCounts.set(lk, (rawClassCounts.get(lk) || 0) + 1);
+    }
+
+    const row = rowFromLexical(lex, predLabel);
+    if (sampled.length < ANALYTICS_SAMPLE_LIMIT) {
+      sampled.push(row);
+    } else {
+      const idx = Math.floor(rng() * valid);
+      if (idx < ANALYTICS_SAMPLE_LIMIT) sampled[idx] = row;
+    }
+  }
+
+  return buildProfilePayload(sampled, {
+    source: 'history',
+    sourceName: 'Live Scan History',
+    datasetId: null,
+    totalRecords: historyStore.length,
+    validRecords: valid,
+    invalidRecords: invalid,
+    missingUrlRecords: missing,
+    protocolCounts,
+    keywordCounts,
+    rawClassCounts,
+    threatCounts,
+    labelColumn: rawClassCounts.size > 0 ? 'prediction_label' : null,
+  });
+}
+
+async function profileDatasetNode(datasetId) {
+  const { rec, error } = getValidDatasetRecord(datasetId);
+  if (error) {
+    const err = new Error(error.detail);
+    err.statusCode = error.code;
+    throw err;
+  }
+  const filePath = assertConfinedDatasetPath(rec.stored_path);
+  if (!fs.existsSync(filePath)) {
+    const err = new Error('Dataset file is no longer available on disk.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const rng = createDeterministicRng(42);
+  const sampled = [];
+  const protocolCounts = { https: 0, http: 0 };
+  const keywordCounts = new Map();
+  const rawClassCounts = new Map();
+  const threatCounts = { safe: 0, suspicious: 0, malicious: 0, unclassified: 0 };
+  let total = 0;
+  let valid = 0;
+  let invalid = 0;
+  let missing = 0;
+  let headers = null;
+  const seenCols = new Set();
+  let urlCol = null;
+  let labelCol = null;
+  const pendingSample = [];
+
+  const handleRow = (row) => {
+    total += 1;
+    const rawUrl = urlCol ? String(row[urlCol] ?? '').trim() : '';
+    const rawLabel = labelCol ? String(row[labelCol] ?? '').trim() : '';
+    if (!rawUrl) {
+      missing += 1;
+      return;
+    }
+    let normUrl;
+    try {
+      normUrl = validateAndNormalizeUrl(rawUrl).normalized_url;
+    } catch {
+      invalid += 1;
+      return;
+    }
+    valid += 1;
+    const lex = extractLexicalAnalysis(normUrl);
+    if (lex.has_https) protocolCounts.https += 1;
+    else protocolCounts.http += 1;
+    for (const kw of lex.suspicious_keywords || []) {
+      keywordCounts.set(kw, (keywordCounts.get(kw) || 0) + 1);
+    }
+    const tcls = normalizeThreatClass(labelCol ? rawLabel : null);
+    threatCounts[tcls] += 1;
+    if (labelCol && rawLabel) {
+      const lk = rawLabel.toLowerCase();
+      rawClassCounts.set(lk, (rawClassCounts.get(lk) || 0) + 1);
+    }
+    const featRow = rowFromLexical(lex, labelCol ? rawLabel : null);
+    if (sampled.length < ANALYTICS_SAMPLE_LIMIT) {
+      sampled.push(featRow);
+    } else {
+      const idx = Math.floor(rng() * valid);
+      if (idx < ANALYTICS_SAMPLE_LIMIT) sampled[idx] = featRow;
+    }
+  };
+
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  for await (const rawLine of rl) {
+    const line = rawLine.replace(/^\ufeff/, '');
+    let obj = null;
+    if (rec.format === 'csv') {
+      if (!line.trim()) continue;
+      const cells = parseCsvLine(line);
+      if (!headers) {
+        headers = cells.map((h, idx) => h || `column_${idx + 1}`);
+        continue;
+      }
+      obj = {};
+      for (let i = 0; i < headers.length; i += 1) obj[headers[i]] = cells[i] ?? '';
+    } else if (rec.format === 'jsonl') {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        invalid += 1;
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        invalid += 1;
+        continue;
+      }
+      if (!headers) headers = [];
+      for (const k of Object.keys(parsed)) {
+        if (!seenCols.has(k) && seenCols.size < 64) {
+          seenCols.add(k);
+          headers.push(k);
+        }
+      }
+      obj = parsed;
+    } else {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (!headers) {
+        headers = ['url'];
+        urlCol = 'url';
+      }
+      obj = { url: trimmed };
+    }
+
+    if (!urlCol && headers && headers.length > 0) {
+      pendingSample.push(obj);
+      if (pendingSample.length < 20) continue;
+      const detected = detectColumns(headers, pendingSample);
+      urlCol = detected.urlCol;
+      labelCol = detected.labelCol;
+      for (const sRow of pendingSample) handleRow(sRow);
+      pendingSample.length = 0;
+      continue;
+    }
+    handleRow(obj);
+  }
+
+  if (pendingSample.length > 0) {
+    if (!urlCol && headers) {
+      const detected = detectColumns(headers, pendingSample);
+      urlCol = detected.urlCol;
+      labelCol = detected.labelCol;
+    }
+    for (const sRow of pendingSample) handleRow(sRow);
+  }
+
+  return buildProfilePayload(sampled, {
+    source: 'dataset',
+    sourceName: rec.file_name,
+    datasetId: rec.dataset_id,
+    totalRecords: total,
+    validRecords: valid,
+    invalidRecords: invalid,
+    missingUrlRecords: missing,
+    protocolCounts,
+    keywordCounts,
+    rawClassCounts,
+    threatCounts,
+    labelColumn: labelCol,
+  });
+}
+
+async function resolveAnalyticsProfile(datasetId) {
+  if (datasetId && String(datasetId).trim()) {
+    return profileDatasetNode(String(datasetId).trim());
+  }
+  return profileScanHistoryNode();
+}
+
+api.get('/analytics/overview', (_req, res) => {
+  const datasets = Array.from(datasetStore.values())
+    .reverse()
+    .filter((d) => d.status === 'completed')
+    .map((d) => ({
+      dataset_id: d.dataset_id,
+      file_name: d.file_name,
+      format: d.format,
+      status: d.status,
+      total_records: d.total_records,
+      valid_urls: d.valid_urls,
+      label_column: d.label_column,
+    }));
+  res.json({
+    capabilities: buildAnalyticsCapabilities(),
+    ml_ready: false,
+    scan_history_count: historyStore.length,
+    datasets,
+    chart_catalog: buildChartCatalog(),
+  });
+});
+
+api.get('/analytics/profile', async (req, res) => {
+  if (isRateLimited(req.ip || 'unknown')) {
+    return res.status(429).json({ detail: 'Rate limit exceeded. Please wait before querying again.' });
+  }
+  try {
+    return res.json(await resolveAnalyticsProfile(req.query?.dataset_id));
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ detail: err?.message || 'Failed to profile dataset.' });
+  }
+});
+
+api.get('/analytics/distributions', async (req, res) => {
+  if (isRateLimited(req.ip || 'unknown')) {
+    return res.status(429).json({ detail: 'Rate limit exceeded. Please wait before querying again.' });
+  }
+  try {
+    const prof = await resolveAnalyticsProfile(req.query?.dataset_id);
+    return res.json({
+      source: prof.source,
+      source_name: prof.source_name,
+      sample_size: prof.sample_size,
+      has_labels: prof.has_labels,
+      active_classes: prof.active_classes,
+      distributions: prof.distributions,
+      class_comparisons: prof.class_comparisons,
+      protocol_distribution: prof.protocol_distribution,
+      suspicious_keyword_frequency: prof.suspicious_keyword_frequency,
+      threat_distribution: prof.threat_distribution,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ detail: err?.message || 'Failed to compute distributions.' });
+  }
+});
+
+api.get('/analytics/correlations', async (req, res) => {
+  if (isRateLimited(req.ip || 'unknown')) {
+    return res.status(429).json({ detail: 'Rate limit exceeded. Please wait before querying again.' });
+  }
+  try {
+    const prof = await resolveAnalyticsProfile(req.query?.dataset_id);
+    return res.json({
+      source: prof.source,
+      source_name: prof.source_name,
+      sample_size: prof.sample_size,
+      ...prof.correlations,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ detail: err?.message || 'Failed to compute correlations.' });
+  }
+});
+
+api.get('/analytics/evaluation', (_req, res) => {
+  return res.json(buildUnavailableEvaluation());
+});
+
+api.post('/analytics/evaluate', (_req, res) => {
+  return res.status(503).json(buildUnavailableEvaluation());
+});
+
+api.get('/analytics/charts', (_req, res) => {
+  return res.json(buildChartCatalog());
+});
+
+api.get('/analytics/charts/:chartType', (req, res) => {
+  const chartType = String(req.params.chartType || '');
+  if (!ALLOWED_CHART_TYPES.has(chartType)) {
+    return res.status(400).json({ detail: `Unsupported chart type '${chartType}'.` });
+  }
+  return res.status(503).json({
+    detail:
+      'Matplotlib PNG chart generation requires the Python backend with matplotlib installed. Real statistical data is served directly via /api/analytics/profile and /api/analytics/correlations.',
+    chart_type: chartType,
+    matplotlib_available: false,
+  });
+});
+
 app.use('/api', api);
 
 async function start() {

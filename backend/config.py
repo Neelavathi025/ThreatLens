@@ -26,3 +26,5 @@ WHOIS_TIMEOUT: float = 5.0
 DNS_TIMEOUT: float = 5.0
 DATASET_UPLOAD_DIR: str = os.getenv("DATASET_UPLOAD_DIR", "data/uploads")
 DATASET_MAX_FILE_SIZE_MB: int = int(os.getenv("DATASET_MAX_FILE_SIZE_MB", "50"))
+CHARTS_OUTPUT_DIR: str = os.getenv("CHARTS_OUTPUT_DIR", "data/charts")
+ANALYTICS_SAMPLE_LIMIT: int = int(os.getenv("ANALYTICS_SAMPLE_LIMIT", "10000"))
